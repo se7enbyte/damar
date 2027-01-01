@@ -1,0 +1,48 @@
+/// Finds folders a build tool can recreate: dependencies, build output and caches.
+namespace damar
+
+/// A recreatable folder and its size.
+@derive(std.Json)
+pub struct Junk { path: str, size: u64, files: u64 }
+
+fn has(files: Vec<Found>, name: str) -> bool {
+    for f in files {
+        if f.name == name { return true }
+    }
+    false
+}
+
+/// Whether the folder `name` is recreatable, judged by the files next to it: a `target` counts
+/// only beside a `Cargo.toml` or `pom.xml`, so a folder that merely shares the name is left alone.
+pub fn is_junk(name: str, beside: Vec<Found>) -> bool {
+    match name {
+        "node_modules" | ".next" | ".nuxt" | ".svelte-kit" | ".turbo" | ".parcel-cache" => has(beside, "package.json"),
+        "target" => has(beside, "Cargo.toml") || has(beside, "pom.xml"),
+        ".gradle" | "build" => has(beside, "build.gradle") || has(beside, "build.gradle.kts"),
+        ".zig-cache" | "zig-cache" | "zig-out" => has(beside, "build.zig"),
+        "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => true,
+        _ => false,
+    }
+}
+
+/// A Python virtual environment is known by the `pyvenv.cfg` inside it.
+pub fn is_venv(name: str, inside: Vec<Found>) -> bool {
+    (name == ".venv" || name == "venv") && has(inside, "pyvenv.cfg")
+}
+
+/// Every outermost junk folder, biggest first.
+pub fn junk_of(t: Tree) -> Vec<Junk> {
+    let out: Vec<Junk> = []
+    for i in 1..t.dirs.len() {
+        if t.dirs[i].junk == i && t.dirs[i].size > 0 {
+            out.push(Junk { path: t.dirs[i].path.clone(), size: t.dirs[i].size, files: t.dirs[i].files })
+        }
+    }
+    out.sort_by { a, b =>
+        match b.size.cmp(a.size) {
+            .Equal => a.path.cmp(b.path),
+            o => o,
+        }
+    }
+    out
+}

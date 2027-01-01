@@ -1,0 +1,8 @@
+/// `damar`: shows where disk space went and what can be reclaimed. Read-only, std only.
+Package {
+    name: "damar"
+    version: "0.1.0"
+    entry: "damar.main"
+    toolchain: "0.0.30"
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+}

@@ -1,0 +1,105 @@
+/// Finds files with the same content: same size, then same first 16 KiB, then same full BLAKE3.
+namespace damar
+
+const HEAD: u64 = 16384
+const CHUNK: u64 = 1048576
+
+/// Files that share one content. All but one of `paths` are redundant.
+@derive(std.Json)
+pub struct Group { size: u64, wasted: u64, paths: Vec<str> }
+
+/// The duplicate groups, most wasteful first, and how many candidates couldn't be read.
+pub struct Dupes { groups: Vec<Group>, unreadable: u64 }
+
+struct Item { path: str, size: u64, key: str }
+
+fn order(a: Item, b: Item) -> Ordering {
+    match a.size.cmp(b.size) {
+        .Equal => match a.key.cmp(b.key) {
+            .Equal => a.path.cmp(b.path),
+            o => o,
+        },
+        o => o,
+    }
+}
+
+fn alike(a: Item, b: Item) -> bool { a.size == b.size && a.key == b.key }
+
+/// Sorts `v` and drops every item that matches no other.
+fn keep_alike(move v: Vec<Item>) -> Vec<Item> {
+    v.sort_by { a, b => order(a, b) }
+    let out: Vec<Item> = []
+    for i in 0..v.len() {
+        let before = i > 0 && alike(v[i - 1], v[i])
+        let after = i + 1 < v.len() && alike(v[i], v[i + 1])
+        if before || after { out.push(Item { path: v[i].path.clone(), size: v[i].size, key: v[i].key.clone() }) }
+    }
+    out
+}
+
+/// The BLAKE3 of the first `limit` bytes of `path`.
+fn digest(path: str, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(limit, CHUNK))
+    let at: u64 = 0
+    while at < limit {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, at, std.num.min(limit - at, CHUNK), mut buf)?
+        if n == 0 { break }
+        h.update(buf.view_of())
+        at += n
+    }
+    std.enc.hex_32(h.finish())
+}
+
+/// Hashes up to `limit` bytes of every item longer than `over`; shorter ones keep their key.
+fn rekey(v: Vec<Item>, over: u64, limit: u64, mut unreadable: u64) -> Vec<Item> needs { std.sys.Fs, std.tasks.Tasks } {
+    let keys = std.tasks.par_map_dynamic(v, 1, { it =>
+        let k: Option<str> = if it.size <= over { .Some(it.key.clone()) } else { try digest(it.path, limit) }
+        k
+    })
+    let out: Vec<Item> = []
+    for i in 0..v.len() {
+        if keys[i] is .Some(k) {
+            out.push(Item { path: v[i].path.clone(), size: v[i].size, key: k.clone() })
+        } else {
+            unreadable += 1
+        }
+    }
+    out
+}
+
+/// Duplicate files of at least `min` bytes. Junk and `.git` folders are left out unless `all`.
+pub fn dupes_of(t: Tree, min: u64, all: bool) -> Dupes needs { std.sys.Fs, std.tasks.Tasks } {
+    let items: Vec<Item> = []
+    for f in t.files {
+        let hidden = t.dirs[f.dir].junk != NONE || t.dirs[f.dir].git
+        if f.size > 0 && f.size >= min && (all || !hidden) {
+            items.push(Item { path: path_of(t, f), size: f.size, key: "" })
+        }
+    }
+    let unreadable: u64 = 0
+    let sized = keep_alike(move items)
+    let headed = keep_alike(rekey(sized, 0, HEAD, mut unreadable))
+    let same = keep_alike(rekey(headed, HEAD, std.u64.MAX, mut unreadable))
+
+    let groups: Vec<Group> = []
+    for i in 0..same.len() {
+        if i > 0 && alike(same[i - 1], same[i]) {
+            let g = groups.len() - 1
+            groups[g].wasted += same[i].size
+            groups[g].paths.push(same[i].path.clone())
+        } else {
+            groups.push(Group { size: same[i].size, wasted: 0, paths: [same[i].path.clone()] })
+        }
+    }
+    groups.sort_by { a, b =>
+        match b.wasted.cmp(a.wasted) {
+            .Equal => a.paths[0].cmp(b.paths[0]),
+            o => o,
+        }
+    }
+    Dupes { groups, unreadable }
+}

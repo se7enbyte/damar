@@ -1,0 +1,121 @@
+/// Walks a directory tree in parallel, one level at a time, and adds up sizes.
+namespace damar
+
+/// "No such index": the parent of the root, or a folder outside any junk.
+pub const NONE: u64 = std.u64.MAX
+
+/// One folder. `size` and `files` cover everything below it once `scan` returns.
+pub struct Dir {
+    path: str
+    parent: u64
+    size: u64
+    files: u64
+    /// Index of the enclosing junk folder (itself included), or `NONE`.
+    junk: u64
+    /// Inside a `.git` folder.
+    git: bool
+}
+
+/// One regular file, stored under the index of its folder.
+pub struct File { name: str, dir: u64, size: u64 }
+
+/// Everything `scan` found. A parent always comes before its children in `dirs`.
+pub struct Tree { dirs: Vec<Dir>, files: Vec<File>, skipped: u64 }
+
+/// A file as one listing sees it.
+pub struct Found { name: str, size: u64, links: u64, id: Option<std.sys.FileId> }
+
+/// One folder's direct contents, read by a worker.
+pub struct Listing { files: Vec<Found>, dirs: Vec<str>, skipped: u64 }
+
+fn look(path: str) -> Listing needs { std.sys.Fs } {
+    let out = Listing { files: [], dirs: [], skipped: 0 }
+    let got = std.sys.Fs.list_lossless(path) catch {
+        std.sys.IoError { .. } => {
+            out.skipped = 1
+            return out
+        }
+    }
+    out.skipped = got.invalid.len()
+    for e in got.entries {
+        match e.kind {
+            .Dir => out.dirs.push(e.name.clone()),
+            .File => {
+                let st: Option<std.sys.Stat> = try std.sys.Fs.stat(std.path.join(path, e.name))
+                if st is .Some(s) {
+                    out.files.push(Found { name: e.name.clone(), size: s.len, links: s.nlink, id: s.file_id() })
+                } else {
+                    out.skipped += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Scans `root`. Symlinks are never followed and a hard-linked file counts once. Folders that
+/// can't be read are counted in `skipped`; only an unreadable `root` fails.
+pub fn scan(root: str) -> Tree needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.list(root)?
+    let at_slash = std.sys.Fs.resolve(root)? == "/"
+    let tree = Tree { dirs: [], files: [], skipped: 0 }
+    tree.dirs.push(Dir { path: root.clone(), parent: NONE, size: 0, files: 0, junk: NONE, git: false })
+    let linked: Set<std.sys.FileId> = Set.new()
+    let level: Vec<u64> = [0]
+    while !level.is_empty() {
+        let paths: Vec<str> = []
+        for d in level { paths.push(tree.dirs[d].path.clone()) }
+        let listings = std.tasks.par_map_dynamic(paths, 4, { p => look(p) })
+        let next: Vec<u64> = []
+        for i in 0..level.len() {
+            let d = level[i]
+            tree.skipped += listings[i].skipped
+            if tree.dirs[d].junk == NONE && is_venv(leaf(paths[i]), listings[i].files) { tree.dirs[d].junk = d }
+            for f in listings[i].files {
+                if f.links > 1 && f.id is .Some(id) {
+                    if !linked.insert(id) { continue }
+                }
+                tree.dirs[d].size += f.size
+                tree.dirs[d].files += 1
+                tree.files.push(File { name: f.name.clone(), dir: d, size: f.size })
+            }
+            for name in listings[i].dirs {
+                if at_slash && d == 0 && is_kernel_dir(name) { continue }
+                let id = tree.dirs.len()
+                let above = tree.dirs[d].junk
+                let junk = if above != NONE { above } else if is_junk(name, listings[i].files) { id } else { NONE }
+                let git = tree.dirs[d].git || name == ".git"
+                tree.dirs.push(Dir { path: std.path.join(paths[i], name), parent: d, size: 0, files: 0, junk, git })
+                next.push(id)
+            }
+        }
+        level = move next
+    }
+    let i = tree.dirs.len()
+    while i > 1 {
+        i -= 1
+        let up = tree.dirs[i].parent
+        let size = tree.dirs[i].size
+        let files = tree.dirs[i].files
+        tree.dirs[up].size += size
+        tree.dirs[up].files += files
+    }
+    tree
+}
+
+fn is_kernel_dir(name: str) -> bool {
+    match name {
+        "proc" | "sys" | "dev" | "run" => true,
+        _ => false,
+    }
+}
+
+/// The full path of `f`.
+pub fn path_of(t: Tree, f: File) -> str { std.path.join(t.dirs[f.dir].path, f.name) }
+
+/// The last part of a path.
+pub fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}

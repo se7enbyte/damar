@@ -1,0 +1,85 @@
+/// The `damar` command line.
+namespace damar
+
+/// See what fills your disk, and what you can take back. Never deletes anything.
+@derive(cli.Command) @cli.Command(name: "damar", version: "0.1.0")
+pub enum Damar {
+    @cli.Command(root: true, help: "See what fills your disk, and what you can take back. Never deletes anything.")
+    Overview {
+        @cli.Command(positional: true, help: "Folder to scan", default: ".")
+        path: str,
+        @cli.Command(short: "n", help: "Rows to show", default: "10")
+        top: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    @cli.Command(help: "List folders your tools can rebuild (node_modules, target, .venv ...)")
+    Junk {
+        @cli.Command(positional: true, help: "Folder to scan", default: ".")
+        path: str,
+        @cli.Command(short: "n", help: "Rows to show", default: "20")
+        top: u64,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    @cli.Command(help: "List files with identical content")
+    Dupes {
+        @cli.Command(positional: true, help: "Folder to scan", default: ".")
+        path: str,
+        @cli.Command(short: "n", help: "Groups to show", default: "10")
+        top: u64,
+        @cli.Command(short: "m", help: "Skip files smaller than this (500, 64K, 10M, 2G)", default: "64K")
+        min: str,
+        @cli.Command(short: "a", help: "Also look inside junk and .git folders")
+        all: bool,
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+}
+
+fn warn(skipped: u64) needs { std.sys.Stdio } {
+    if skipped > 0 { std.sys.Stdio.eprintln("damar: skipped ${count(skipped, "unreadable item", "unreadable items")}") }
+}
+
+/// Runs one command and returns what it prints. JSON always holds every row.
+pub fn run(cmd: Damar, color: bool) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    match cmd {
+        .Overview { path, top, json } => {
+            let o = overview_of(scan(path)?, top)
+            warn(o.skipped)
+            if json { "${std.json.encode(o)}\n" } else { show_overview(o, color) }
+        },
+        .Junk { path, top, json } => {
+            let t = scan(path)?
+            warn(t.skipped)
+            let j = junk_of(t)
+            if json { "${std.json.encode(j)}\n" } else { show_junk(j, top, color) }
+        },
+        .Dupes { path, top, min, all, json } => {
+            let least = parse_size(min)?
+            let t = scan(path)?
+            let d = dupes_of(t, least, all)
+            warn(t.skipped + d.unreadable)
+            if json { "${std.json.encode(d.groups)}\n" } else { show_dupes(d, top, color) }
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let cmd = cli.parse<Damar>(std.os.args())?
+        let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "") == ""
+        provide { std.tasks.PoolTasks } { std.sys.Stdio.write_out(run(cmd, color)?)? }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("damar: ${safe(path)}: $kind")
+            1
+        },
+        std.Malformed { .. } | std.Overflow {} => {
+            std.sys.Stdio.eprintln("damar: --min takes a size such as 500, 64K, 10M or 2G")
+            2
+        },
+        u => cli.report(u),
+    }
+}

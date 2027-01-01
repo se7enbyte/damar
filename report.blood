@@ -1,0 +1,169 @@
+/// Turns results into terminal text and JSON.
+namespace damar
+
+const BAR: u64 = 24
+const RED: str = "\x1b[31m"
+const BOLD: str = "\x1b[1m"
+const DIM: str = "\x1b[2m"
+const RESET: str = "\x1b[0m"
+
+/// `bytes` with one decimal in the largest binary unit that fits: `1.5 MiB`.
+pub fn human(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units: Vec<str> = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let unit: u64 = 1024
+    let i: u64 = 0
+    while i + 1 < units.len() && bytes / unit >= 1024 {
+        unit *= 1024
+        i += 1
+    }
+    let tenth = (bytes % unit) / (unit / 1024) * 10 / 1024
+    "${bytes / unit}.$tenth ${units[i]}"
+}
+
+/// Reads `500`, `64K`, `10M` or `2G` as bytes (binary units, any case).
+pub fn parse_size(text: str) -> u64 fails { std.Malformed, std.Overflow } {
+    let t = std.text.ascii_lower_str(text)
+    let scale: u64 = if t.ends_with("k") { 1024 } else if t.ends_with("m") { 1048576 } else if t.ends_with("g") { 1073741824 } else { 1 }
+    let digits = if scale == 1 { t.clone() } else { t[0..t.len() - 1].clone() }
+    let n = std.num.parse_u64(digits)?
+    if n > std.u64.MAX / scale { fail std.Overflow {} }
+    n * scale
+}
+
+/// A path safe to print: control characters, which could drive the terminal, become `?`.
+pub fn safe(path: str) -> str {
+    let out = ""
+    for c in path.chars() {
+        let u: u32 = c
+        if u < 32 || (u >= 127 && u < 160) { out.push("?") } else { out.push_char(c) }
+    }
+    out
+}
+
+fn paint(color: bool, code: str, text: str) -> str {
+    if color { "$code$text$RESET" } else { text.clone() }
+}
+
+fn right(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, text, width, std.text.Char(32))
+    out
+}
+
+fn bar(part: u64, whole: u64, color: bool) -> str {
+    let full = if whole == 0 { 0 } else { std.num.min((part.to_f64() / whole.to_f64() * BAR.to_f64() + 0.5).to_u64(), BAR) }
+    let on = ""
+    for _ in 0..full { on.push("█") }
+    let off = ""
+    for _ in full..BAR { off.push("░") }
+    "${paint(color, RED, on)}${paint(color, DIM, off)}"
+}
+
+fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// A named size: a folder, or a file when `dir` is false.
+@derive(std.Json)
+pub struct Entry { path: str, size: u64, dir: bool }
+
+/// What `damar PATH` answers.
+@derive(std.Json)
+pub struct Overview {
+    path: str
+    size: u64
+    files: u64
+    skipped: u64
+    entries: Vec<Entry>
+    biggest_files: Vec<Entry>
+    junk_size: u64
+    junk_folders: u64
+}
+
+fn by_size(a: Entry, b: Entry) -> Ordering {
+    match b.size.cmp(a.size) {
+        .Equal => a.path.cmp(b.path),
+        o => o,
+    }
+}
+
+fn first(move v: Vec<Entry>, n: u64) -> Vec<Entry> {
+    v.sort_by { a, b => by_size(a, b) }
+    v.slice(0, std.num.min(n, v.len()))
+}
+
+/// The `top` biggest direct children and files of a scanned tree.
+pub fn overview_of(t: Tree, top: u64) -> Overview {
+    let entries: Vec<Entry> = []
+    for d in t.dirs {
+        if d.parent == 0 { entries.push(Entry { path: d.path.clone(), size: d.size, dir: true }) }
+    }
+    let files: Vec<Entry> = []
+    for f in t.files {
+        if f.dir == 0 { entries.push(Entry { path: path_of(t, f), size: f.size, dir: false }) }
+        files.push(Entry { path: path_of(t, f), size: f.size, dir: false })
+    }
+    let junk = junk_of(t)
+    let junk_size: u64 = 0
+    for j in junk { junk_size += j.size }
+    Overview {
+        path: t.dirs[0].path.clone(),
+        size: t.dirs[0].size,
+        files: t.dirs[0].files,
+        skipped: t.skipped,
+        entries: first(move entries, top),
+        biggest_files: first(move files, std.num.min(top, 5)),
+        junk_size,
+        junk_folders: junk.len(),
+    }
+}
+
+/// The overview as terminal text.
+pub fn show_overview(o: Overview, color: bool) -> str {
+    let out = "\n  ${paint(color, BOLD, human(o.size))} in ${count(o.files, "file", "files")}  ${paint(color, DIM, safe(o.path))}\n\n"
+    for e in o.entries {
+        let name = if e.dir { "${safe(leaf(e.path))}/" } else { safe(leaf(e.path)) }
+        out.push("  ${bar(e.size, o.size, color)}  ${right(human(e.size), 10)}  $name\n")
+    }
+    if !o.biggest_files.is_empty() {
+        out.push("\n  ${paint(color, BOLD, "Biggest files")}\n")
+        for e in o.biggest_files { out.push("  ${right(human(e.size), 10)}  ${safe(e.path)}\n") }
+    }
+    if o.junk_folders > 0 {
+        out.push("\n  ${paint(color, RED, human(o.junk_size))} can be rebuilt, in ${count(o.junk_folders, "folder", "folders")}. See: damar junk\n")
+    }
+    out.push("\n")
+    out
+}
+
+/// The junk list as terminal text, `top` rows at most.
+pub fn show_junk(junk: Vec<Junk>, top: u64, color: bool) -> str {
+    if junk.is_empty() { return "\n  No junk found.\n\n" }
+    let sum: u64 = 0
+    for j in junk { sum += j.size }
+    let out = "\n  ${paint(color, BOLD, human(sum))} can be rebuilt, in ${count(junk.len(), "folder", "folders")}\n\n"
+    for i in 0..std.num.min(top, junk.len()) {
+        out.push("  ${bar(junk[i].size, sum, color)}  ${right(human(junk[i].size), 10)}  ${safe(junk[i].path)}\n")
+    }
+    push_rest(mut out, junk.len(), top, color)
+    out
+}
+
+/// The duplicate groups as terminal text, `top` groups at most.
+pub fn show_dupes(d: Dupes, top: u64, color: bool) -> str {
+    if d.groups.is_empty() { return "\n  No duplicates found.\n\n" }
+    let sum: u64 = 0
+    for g in d.groups { sum += g.wasted }
+    let out = "\n  ${paint(color, BOLD, human(sum))} wasted, in ${count(d.groups.len(), "group", "groups")} of identical files\n"
+    for i in 0..std.num.min(top, d.groups.len()) {
+        let n = d.groups[i].paths.len()
+        out.push("\n  ${paint(color, RED, human(d.groups[i].wasted))} wasted  ${paint(color, DIM, "$n × ${human(d.groups[i].size)}")}\n")
+        for p in d.groups[i].paths { out.push("    ${safe(p)}\n") }
+    }
+    push_rest(mut out, d.groups.len(), top, color)
+    out
+}
+
+fn push_rest(mut out: str, len: u64, top: u64, color: bool) {
+    if len > top { out.push("\n  ${paint(color, DIM, "${len - top} more, use -n to see them")}\n") }
+    out.push("\n")
+}
